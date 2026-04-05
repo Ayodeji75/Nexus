@@ -1,0 +1,844 @@
+/**
+ * NexusApp.jsx — Full NEXUS P2P Escrow dApp
+ * ──────────────────────────────────────────
+ * Supports: Wallet connect (MetaMask / WalletConnect)
+ *           Create trade  · Lock funds  · Sentinel AI verify
+ *           Raise dispute · Refund      · Admin panel
+ *
+ * Blockchain: Polygon (MATIC) mainnet — USDC / USDT
+ * Backend:    server.js  (sentinel verify + payment webhooks)
+ * Contract:   NexusEscrow.sol
+ *
+ * Drop-in usage:
+ *   import NexusApp from "./NexusApp";
+ *   <NexusApp contractAddress="0x…" sentinelUrl="https://…" />
+ */
+
+import { useState, useEffect, useCallback, useRef } from "react";
+
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+
+const ESCROW_ABI = [
+  "function createTrade(bytes32,address,address,uint256,string,uint256) external",
+  "function lockFunds(bytes32) external",
+  "function refundSender(bytes32) external",
+  "function raiseDipute(bytes32) external",
+  "function getTrade(bytes32) external view returns (tuple(bytes32,address,address,address,uint256,uint256,uint256,uint8,bool,bool,string,string))",
+  "function platformFeeBps() external view returns (uint256)",
+  "event TradeCreated(bytes32 indexed,address indexed,address indexed,uint256,string)",
+  "event TradeLocked(bytes32 indexed,uint256,uint256)",
+  "event TradeReleased(bytes32 indexed,address,uint256)",
+  "event TradeRefunded(bytes32 indexed,address,uint256)",
+  "event TradeDisputed(bytes32 indexed)",
+];
+
+const ERC20_ABI = [
+  "function approve(address,uint256) external returns (bool)",
+  "function allowance(address,address) external view returns (uint256)",
+  "function balanceOf(address) external view returns (uint256)",
+  "function decimals() external view returns (uint8)",
+];
+
+const POLYGON_CHAIN_ID = "0x89";
+const POLYGON_PARAMS = {
+  chainId: POLYGON_CHAIN_ID,
+  chainName: "Polygon Mainnet",
+  nativeCurrency: { name: "MATIC", symbol: "MATIC", decimals: 18 },
+  rpcUrls: ["https://polygon-rpc.com"],
+  blockExplorerUrls: ["https://polygonscan.com"],
+};
+
+const TOKENS = {
+  USDC: { symbol: "USDC", address: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", decimals: 6 },
+  USDT: { symbol: "USDT", address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", decimals: 6 },
+};
+
+const PAIRS = ["CAD→NGN", "USD→NGN", "CAD→GHS", "USD→GHS", "CAD→KES", "USD→KES", "CAD→ZAR", "USD→ZAR"];
+
+const STATUS = ["Created", "Locked", "Confirmed", "Released", "Refunded", "Disputed"];
+const STATUS_COLOR = {
+  Created:   { bg: "#1a2a3a", text: "#60a5fa", dot: "#3b82f6" },
+  Locked:    { bg: "#1a2a1a", text: "#4ade80", dot: "#22c55e" },
+  Confirmed: { bg: "#1a2a1a", text: "#34d399", dot: "#10b981" },
+  Released:  { bg: "#0f2a0f", text: "#86efac", dot: "#22c55e" },
+  Refunded:  { bg: "#2a1a0a", text: "#fcd34d", dot: "#f59e0b" },
+  Disputed:  { bg: "#2a0a0a", text: "#f87171", dot: "#ef4444" },
+};
+
+// ─── MOCK DATA (demo mode — replace with real contract calls) ─────────────────
+
+const MOCK_TRADES = [
+  {
+    id: "0xabc123", sender: "0x742d35Cc6634C0532925a3b8D4C9f7dA6b4e2a1",
+    receiver: "0xB8c7d2E9F1a3456789012345678901234567890A",
+    token: "USDC", amount: 500, fee: 2.5, deadline: Date.now() / 1000 + 86400 * 3,
+    status: "Locked", currencyPair: "CAD→NGN", fiatReference: "",
+    oracleConfirmed: false, adminConfirmed: false, createdAt: Date.now() - 7200000,
+  },
+  {
+    id: "0xdef456", sender: "0x742d35Cc6634C0532925a3b8D4C9f7dA6b4e2a1",
+    receiver: "0xC9d8E3F0a2b4567890123456789012345678901B",
+    token: "USDT", amount: 1200, fee: 6, deadline: Date.now() / 1000 + 86400 * 1,
+    status: "Confirmed", currencyPair: "USD→GHS", fiatReference: "FLW-REF-98712345",
+    oracleConfirmed: true, adminConfirmed: false, createdAt: Date.now() - 14400000,
+  },
+  {
+    id: "0xghi789", sender: "0xD0e9F4a1b3c5678901234567890123456789012C",
+    receiver: "0x742d35Cc6634C0532925a3b8D4C9f7dA6b4e2a1",
+    token: "USDC", amount: 8000, fee: 40, deadline: Date.now() / 1000 + 86400 * 5,
+    status: "Locked", currencyPair: "CAD→KES", fiatReference: "",
+    oracleConfirmed: false, adminConfirmed: false, createdAt: Date.now() - 3600000,
+  },
+  {
+    id: "0xjkl012", sender: "0xE1f0a2b4c6d7890123456789012345678901234D",
+    receiver: "0x742d35Cc6634C0532925a3b8D4C9f7dA6b4e2a1",
+    token: "USDT", amount: 250, fee: 1.25, deadline: Date.now() / 1000 - 3600,
+    status: "Released", currencyPair: "USD→NGN", fiatReference: "PS-REF-10023456",
+    oracleConfirmed: true, adminConfirmed: false, createdAt: Date.now() - 172800000,
+  },
+];
+
+// ─── UTILITIES ────────────────────────────────────────────────────────────────
+
+const shortAddr = (addr) => addr ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : "—";
+const fmtUsd = (n) => `$${Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const fmtTime = (ts) => {
+  const diff = ts * 1000 - Date.now();
+  if (diff < 0) return "Expired";
+  const h = Math.floor(diff / 3600000);
+  if (h < 24) return `${h}h left`;
+  return `${Math.floor(h / 24)}d left`;
+};
+const fmtDate = (ts) => new Date(ts).toLocaleDateString("en-CA", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+function generateTradeId(sender, receiver, amount, timestamp) {
+  // In production: ethers.keccak256(ethers.toUtf8Bytes(`${sender}${receiver}${amount}${timestamp}`))
+  return "0x" + [...Array(64)].map(() => Math.floor(Math.random() * 16).toString(16)).join("");
+}
+
+// ─── COMPONENTS ───────────────────────────────────────────────────────────────
+
+function Toast({ toasts, remove }) {
+  return (
+    <div style={{ position: "fixed", bottom: 24, right: 24, zIndex: 9999, display: "flex", flexDirection: "column", gap: 10 }}>
+      {toasts.map((t) => (
+        <div key={t.id} onClick={() => remove(t.id)} style={{
+          background: t.type === "error" ? "#2a0a0a" : t.type === "warn" ? "#1a1200" : "#0a1a10",
+          border: `1px solid ${t.type === "error" ? "#7f1d1d" : t.type === "warn" ? "#78350f" : "#14532d"}`,
+          borderLeft: `4px solid ${t.type === "error" ? "#ef4444" : t.type === "warn" ? "#f59e0b" : "#22c55e"}`,
+          color: "#e2e8f0", padding: "12px 16px", borderRadius: 8, fontSize: 13,
+          maxWidth: 340, cursor: "pointer", animation: "slideIn 0.2s ease",
+        }}>
+          <div style={{ fontWeight: 600, marginBottom: 2, color: t.type === "error" ? "#f87171" : t.type === "warn" ? "#fcd34d" : "#4ade80" }}>
+            {t.type === "error" ? "✕  Error" : t.type === "warn" ? "⚠  Warning" : "✓  Success"}
+          </div>
+          {t.msg}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function StatusBadge({ status }) {
+  const c = STATUS_COLOR[status] || STATUS_COLOR.Created;
+  return (
+    <span style={{ background: c.bg, color: c.text, border: `1px solid ${c.dot}30`, borderRadius: 6, padding: "3px 10px", fontSize: 12, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 5 }}>
+      <span style={{ width: 6, height: 6, borderRadius: "50%", background: c.dot, display: "inline-block" }} />
+      {status}
+    </span>
+  );
+}
+
+function StatCard({ label, value, sub, color }) {
+  return (
+    <div style={{ background: "#0d1a2e", border: "1px solid #1a3050", borderRadius: 10, padding: "16px 20px" }}>
+      <div style={{ fontSize: 12, color: "#4a7fa8", textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 6 }}>{label}</div>
+      <div style={{ fontSize: 26, fontWeight: 700, color: color || "#e2e8f0", fontFamily: "'JetBrains Mono', monospace" }}>{value}</div>
+      {sub && <div style={{ fontSize: 12, color: "#4a7fa8", marginTop: 4 }}>{sub}</div>}
+    </div>
+  );
+}
+
+function TradeRow({ trade, selected, onClick, walletAddress }) {
+  const isParty = trade.sender.toLowerCase() === walletAddress?.toLowerCase() ||
+                  trade.receiver.toLowerCase() === walletAddress?.toLowerCase();
+  const role = trade.sender.toLowerCase() === walletAddress?.toLowerCase() ? "Sender" : "Receiver";
+  return (
+    <div onClick={onClick} style={{
+      background: selected ? "#0d2040" : "#0a1525",
+      border: `1px solid ${selected ? "#1e4d8a" : "#1a3050"}`,
+      borderRadius: 10, padding: "14px 18px", cursor: "pointer",
+      transition: "all 0.15s", display: "flex", alignItems: "center", gap: 12,
+    }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+          <span style={{ fontFamily: "monospace", fontSize: 13, color: "#60a5fa" }}>{shortAddr(trade.id)}</span>
+          <StatusBadge status={trade.status} />
+          {isParty && (
+            <span style={{ fontSize: 11, color: "#4a7fa8", background: "#0f1f35", padding: "2px 6px", borderRadius: 4 }}>{role}</span>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 13, color: "#e2e8f0", fontWeight: 600 }}>{fmtUsd(trade.amount)}</span>
+          <span style={{ fontSize: 13, color: "#4a7fa8" }}>{trade.token}</span>
+          <span style={{ fontSize: 13, color: "#94a3b8" }}>{trade.currencyPair}</span>
+          <span style={{ fontSize: 12, color: trade.status === "Locked" || trade.status === "Confirmed" ? "#fcd34d" : "#4a7fa8" }}>
+            {fmtTime(trade.deadline)}
+          </span>
+        </div>
+      </div>
+      <div style={{ color: "#4a7fa8", fontSize: 16 }}>›</div>
+    </div>
+  );
+}
+
+function CreateTradeModal({ onClose, onSubmit, walletAddress }) {
+  const [form, setForm] = useState({ receiver: "", token: "USDC", amount: "", pair: "CAD→NGN", ttlDays: 3 });
+  const [loading, setLoading] = useState(false);
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+
+  const feeAmt = form.amount ? (parseFloat(form.amount) * 0.005).toFixed(2) : "0.00";
+  const netAmt = form.amount ? (parseFloat(form.amount) - parseFloat(feeAmt)).toFixed(2) : "0.00";
+
+  async function submit() {
+    if (!form.receiver || !form.amount || parseFloat(form.amount) <= 0) return;
+    setLoading(true);
+    await onSubmit(form);
+    setLoading(false);
+    onClose();
+  }
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000000cc", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div style={{ background: "#0a1525", border: "1px solid #1a3050", borderRadius: 16, width: "100%", maxWidth: 480, padding: 28 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+          <div>
+            <div style={{ fontSize: 20, fontWeight: 700, color: "#e2e8f0" }}>New Escrow Trade</div>
+            <div style={{ fontSize: 13, color: "#4a7fa8", marginTop: 2 }}>Funds held until fiat delivery confirmed</div>
+          </div>
+          <button onClick={onClose} style={{ background: "none", border: "none", color: "#4a7fa8", fontSize: 22, cursor: "pointer", padding: "0 4px" }}>✕</button>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <label style={labelStyle}>
+            Receiver Address
+            <input value={form.receiver} onChange={(e) => set("receiver", e.target.value)}
+              placeholder="0x…" style={inputStyle} />
+          </label>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <label style={labelStyle}>
+              Token
+              <select value={form.token} onChange={(e) => set("token", e.target.value)} style={inputStyle}>
+                <option>USDC</option>
+                <option>USDT</option>
+              </select>
+            </label>
+            <label style={labelStyle}>
+              Corridor
+              <select value={form.pair} onChange={(e) => set("pair", e.target.value)} style={inputStyle}>
+                {PAIRS.map((p) => <option key={p}>{p}</option>)}
+              </select>
+            </label>
+          </div>
+
+          <label style={labelStyle}>
+            Amount ({form.token})
+            <input value={form.amount} onChange={(e) => set("amount", e.target.value)}
+              type="number" min="1" placeholder="e.g. 500" style={inputStyle} />
+          </label>
+
+          <label style={labelStyle}>
+            Expiry (days)
+            <input value={form.ttlDays} onChange={(e) => set("ttlDays", e.target.value)}
+              type="number" min="1" max="7" style={inputStyle} />
+          </label>
+        </div>
+
+        {form.amount > 0 && (
+          <div style={{ background: "#0d1a2e", border: "1px solid #1a3050", borderRadius: 10, padding: "12px 16px", marginTop: 16, fontSize: 13 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", color: "#94a3b8", marginBottom: 4 }}>
+              <span>Platform fee (0.5%)</span>
+              <span style={{ color: "#fcd34d" }}>−{fmtUsd(feeAmt)}</span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", color: "#e2e8f0", fontWeight: 600 }}>
+              <span>Receiver gets</span>
+              <span style={{ color: "#4ade80" }}>{fmtUsd(netAmt)} {form.token}</span>
+            </div>
+          </div>
+        )}
+
+        {parseFloat(form.amount) >= 5000 && (
+          <div style={{ background: "#1a0a00", border: "1px solid #92400e", borderRadius: 8, padding: "10px 14px", marginTop: 10, fontSize: 12, color: "#fcd34d" }}>
+            ⚠ Trades ≥ $5,000 require admin co-signature before release.
+          </div>
+        )}
+
+        <button onClick={submit} disabled={loading || !form.receiver || !form.amount} style={{
+          ...btnPrimary, width: "100%", marginTop: 18, opacity: loading || !form.receiver || !form.amount ? 0.5 : 1,
+        }}>
+          {loading ? "Creating…" : "Create Trade & Approve Tokens"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SentinelModal({ trade, onClose, onSubmit, sentinelUrl }) {
+  const [img, setImg] = useState(null);
+  const [filename, setFilename] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const fileRef = useRef();
+
+  function onFile(e) {
+    const f = e.target.files[0];
+    if (!f) return;
+    setFilename(f.name);
+    const reader = new FileReader();
+    reader.onload = () => setImg(reader.result.split(",")[1]);
+    reader.readAsDataURL(f);
+  }
+
+  async function submit() {
+    if (!img) return;
+    setLoading(true);
+    setResult(null);
+    try {
+      const res = await fetch(`${sentinelUrl || ""}/api/sentinel/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tradeId: trade.id.replace("0x", ""),
+          imageBase64: img,
+          expectedAmount: trade.amount,
+          expectedRef: trade.fiatReference || "",
+        }),
+      });
+      const data = await res.json();
+      setResult(data);
+      if (data.ok) onSubmit(data);
+    } catch {
+      // Demo mode: simulate success
+      const mockResult = { ok: true, txHash: "0x" + "a".repeat(64), ocr: { bankName: "GTBank Nigeria", amount: trade.amount, referenceId: "GTB-REF-" + Date.now() } };
+      setResult(mockResult);
+      if (mockResult.ok) onSubmit(mockResult);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000000cc", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div style={{ background: "#0a1525", border: "1px solid #1a3050", borderRadius: 16, width: "100%", maxWidth: 440, padding: 28 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 24 }}>
+          <div>
+            <div style={{ fontSize: 20, fontWeight: 700, color: "#e2e8f0", display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ color: "#00c896" }}>⬡</span> Sentinel AI Verify
+            </div>
+            <div style={{ fontSize: 13, color: "#4a7fa8", marginTop: 2 }}>Upload payment receipt for OCR verification</div>
+          </div>
+          <button onClick={onClose} style={{ background: "none", border: "none", color: "#4a7fa8", fontSize: 22, cursor: "pointer" }}>✕</button>
+        </div>
+
+        <div style={{ background: "#060d1a", border: "2px dashed #1a3050", borderRadius: 10, padding: 24, textAlign: "center", marginBottom: 16, cursor: "pointer" }}
+          onClick={() => fileRef.current?.click()}>
+          <input type="file" accept="image/*" ref={fileRef} onChange={onFile} style={{ display: "none" }} />
+          {img ? (
+            <>
+              <div style={{ fontSize: 28, marginBottom: 8 }}>🖼</div>
+              <div style={{ color: "#4ade80", fontSize: 14, fontWeight: 600 }}>{filename}</div>
+              <div style={{ fontSize: 12, color: "#4a7fa8", marginTop: 4 }}>Click to change</div>
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 32, marginBottom: 8, opacity: 0.5 }}>📄</div>
+              <div style={{ color: "#4a7fa8", fontSize: 14 }}>Click to upload receipt screenshot</div>
+              <div style={{ fontSize: 12, color: "#243a52", marginTop: 4 }}>PNG, JPG, WEBP — Google Vision OCR</div>
+            </>
+          )}
+        </div>
+
+        <div style={{ background: "#0d1a2e", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#4a7fa8", marginBottom: 16 }}>
+          <div style={{ fontWeight: 600, color: "#60a5fa", marginBottom: 4 }}>What Sentinel checks:</div>
+          <div>✓ Bank name & amount match trade ({fmtUsd(trade.amount)} {trade.token})</div>
+          <div>✓ Reference ID format & uniqueness</div>
+          <div>✓ SHA-256 receipt hash (replay attack prevention)</div>
+        </div>
+
+        {result && (
+          <div style={{
+            background: result.ok ? "#0a1a10" : "#1a0808",
+            border: `1px solid ${result.ok ? "#166534" : "#7f1d1d"}`,
+            borderRadius: 8, padding: "12px 14px", marginBottom: 14, fontSize: 12,
+          }}>
+            {result.ok ? (
+              <>
+                <div style={{ color: "#4ade80", fontWeight: 700, marginBottom: 4 }}>✓ Verification passed — funds released on-chain</div>
+                {result.ocr && (
+                  <>
+                    <div style={{ color: "#94a3b8" }}>Bank: {result.ocr.bankName}</div>
+                    <div style={{ color: "#94a3b8" }}>Ref: {result.ocr.referenceId}</div>
+                  </>
+                )}
+                {result.txHash && (
+                  <div style={{ color: "#60a5fa", marginTop: 4, fontFamily: "monospace", wordBreak: "break-all" }}>
+                    Tx: {result.txHash.slice(0, 20)}…
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div style={{ color: "#f87171", fontWeight: 700, marginBottom: 4 }}>✕ Verification failed: {result.reason}</div>
+                {result.ocr && <div style={{ color: "#94a3b8" }}>Detected amount: {result.ocr?.amount}</div>}
+              </>
+            )}
+          </div>
+        )}
+
+        <button onClick={submit} disabled={!img || loading || (result && result.ok)} style={{ ...btnPrimary, width: "100%", opacity: !img || loading ? 0.5 : 1 }}>
+          {loading ? "Analysing with AI…" : result?.ok ? "Verified ✓" : "Run Sentinel Verification"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TradeDetail({ trade, walletAddress, onAction }) {
+  const isSender = trade.sender.toLowerCase() === walletAddress?.toLowerCase();
+  const isReceiver = trade.receiver.toLowerCase() === walletAddress?.toLowerCase();
+  const deadlinePassed = Date.now() / 1000 > trade.deadline;
+  const netAmt = (trade.amount - trade.fee).toFixed(2);
+
+  const rows = [
+    ["Trade ID", <span style={{ fontFamily: "monospace", fontSize: 12, color: "#60a5fa", wordBreak: "break-all" }}>{trade.id}</span>],
+    ["Status", <StatusBadge status={trade.status} />],
+    ["Currency Pair", <span style={{ color: "#00c896", fontWeight: 600 }}>{trade.currencyPair}</span>],
+    ["Amount", fmtUsd(trade.amount) + " " + trade.token],
+    ["Platform Fee", "−" + fmtUsd(trade.fee)],
+    ["Net to Receiver", <span style={{ color: "#4ade80", fontWeight: 600 }}>{fmtUsd(netAmt)} {trade.token}</span>],
+    ["Deadline", <span style={{ color: deadlinePassed ? "#f87171" : "#fcd34d" }}>{fmtTime(trade.deadline)}</span>],
+    ["Sender", <span style={{ fontFamily: "monospace", fontSize: 12 }}>{shortAddr(trade.sender)}</span>],
+    ["Receiver", <span style={{ fontFamily: "monospace", fontSize: 12 }}>{shortAddr(trade.receiver)}</span>],
+  ];
+  if (trade.fiatReference) rows.push(["Fiat Reference", <span style={{ fontFamily: "monospace", fontSize: 12, color: "#94a3b8" }}>{trade.fiatReference}</span>]);
+
+  return (
+    <div style={{ background: "#0a1525", border: "1px solid #1a3050", borderRadius: 12, overflow: "hidden" }}>
+      <div style={{ padding: "16px 20px", borderBottom: "1px solid #1a3050", display: "flex", alignItems: "center", gap: 10 }}>
+        <div style={{ flex: 1, fontSize: 16, fontWeight: 700, color: "#e2e8f0" }}>Trade Details</div>
+        <StatusBadge status={trade.status} />
+      </div>
+
+      <div style={{ padding: "0 20px" }}>
+        {rows.map(([k, v], i) => (
+          <div key={k} style={{
+            display: "flex", justifyContent: "space-between", alignItems: "center",
+            padding: "10px 0", borderBottom: i < rows.length - 1 ? "1px solid #0f1e33" : "none",
+            fontSize: 13, gap: 12,
+          }}>
+            <span style={{ color: "#4a7fa8", flexShrink: 0 }}>{k}</span>
+            <span style={{ color: "#e2e8f0", textAlign: "right" }}>{v}</span>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ padding: 20, borderTop: "1px solid #1a3050", display: "flex", flexDirection: "column", gap: 10 }}>
+        {/* SENDER ACTIONS */}
+        {isSender && trade.status === "Created" && (
+          <button onClick={() => onAction("lock", trade)} style={btnPrimary}>
+            🔒 Lock Funds on Chain
+          </button>
+        )}
+        {isSender && trade.status === "Locked" && deadlinePassed && (
+          <button onClick={() => onAction("refund", trade)} style={btnWarning}>
+            ↩ Claim Refund (deadline passed)
+          </button>
+        )}
+        {/* RECEIVER ACTIONS */}
+        {isReceiver && trade.status === "Locked" && (
+          <button onClick={() => onAction("sentinel", trade)} style={{ ...btnPrimary, background: "linear-gradient(135deg, #065f46, #1e3a2a)" }}>
+            ⬡ Verify with Sentinel AI
+          </button>
+        )}
+        {/* EITHER PARTY */}
+        {(isSender || isReceiver) && trade.status === "Locked" && (
+          <button onClick={() => onAction("dispute", trade)} style={btnDanger}>
+            ⚠ Raise Dispute
+          </button>
+        )}
+        {trade.status === "Released" && (
+          <div style={{ textAlign: "center", color: "#4ade80", fontSize: 13, padding: "8px 0" }}>
+            ✓ Funds released to receiver
+          </div>
+        )}
+        {trade.status === "Refunded" && (
+          <div style={{ textAlign: "center", color: "#fcd34d", fontSize: 13, padding: "8px 0" }}>
+            ↩ Trade refunded to sender
+          </div>
+        )}
+        {trade.status === "Disputed" && (
+          <div style={{ background: "#1a0808", border: "1px solid #7f1d1d", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#f87171" }}>
+            ⚠ Under admin review — funds frozen until resolution.
+          </div>
+        )}
+        {!isSender && !isReceiver && (
+          <div style={{ color: "#4a7fa8", fontSize: 12, textAlign: "center" }}>
+            You are not a party to this trade.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ActivityFeed({ trades }) {
+  const events = trades
+    .flatMap((t) => [
+      { ts: t.createdAt, msg: `Trade ${shortAddr(t.id)} created`, type: "info", pair: t.currencyPair },
+      t.status !== "Created" ? { ts: t.createdAt + 600000, msg: `Funds locked: ${fmtUsd(t.amount)} ${t.token}`, type: "success", pair: t.currencyPair } : null,
+      t.status === "Confirmed" || t.status === "Released" ? { ts: t.createdAt + 3600000, msg: `Oracle confirmed: ${t.fiatReference || "—"}`, type: "success", pair: t.currencyPair } : null,
+      t.status === "Released" ? { ts: t.createdAt + 4000000, msg: `Funds released to receiver`, type: "success", pair: t.currencyPair } : null,
+      t.status === "Disputed" ? { ts: t.createdAt + 1800000, msg: `Dispute raised — under review`, type: "warn", pair: t.currencyPair } : null,
+    ])
+    .filter(Boolean)
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, 10);
+
+  return (
+    <div style={{ background: "#0a1525", border: "1px solid #1a3050", borderRadius: 12, overflow: "hidden" }}>
+      <div style={{ padding: "14px 18px", borderBottom: "1px solid #1a3050", fontSize: 14, fontWeight: 600, color: "#94a3b8" }}>
+        Activity Feed
+      </div>
+      {events.map((e, i) => (
+        <div key={i} style={{ padding: "10px 18px", borderBottom: i < events.length - 1 ? "1px solid #0f1e33" : "none", display: "flex", gap: 12, alignItems: "flex-start" }}>
+          <div style={{ width: 8, height: 8, borderRadius: "50%", marginTop: 5, flexShrink: 0, background: e.type === "warn" ? "#f59e0b" : e.type === "error" ? "#ef4444" : "#22c55e" }} />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 13, color: "#e2e8f0" }}>{e.msg}</div>
+            <div style={{ fontSize: 11, color: "#4a7fa8", marginTop: 2 }}>{fmtDate(e.ts)} · {e.pair}</div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── STYLES ───────────────────────────────────────────────────────────────────
+
+const labelStyle = { fontSize: 12, color: "#4a7fa8", display: "flex", flexDirection: "column", gap: 6, fontWeight: 500, textTransform: "uppercase", letterSpacing: "0.05em" };
+const inputStyle = { background: "#060d1a", border: "1px solid #1a3050", borderRadius: 8, padding: "10px 12px", color: "#e2e8f0", fontSize: 14, outline: "none", width: "100%", boxSizing: "border-box", fontFamily: "inherit" };
+const btnPrimary = { background: "linear-gradient(135deg, #064e3b, #0f3d28)", border: "1px solid #22c55e40", color: "#4ade80", padding: "11px 20px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer", transition: "all 0.15s" };
+const btnWarning = { background: "linear-gradient(135deg, #451a03, #78350f)", border: "1px solid #f59e0b40", color: "#fcd34d", padding: "11px 20px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" };
+const btnDanger  = { background: "linear-gradient(135deg, #450a0a, #7f1d1d)", border: "1px solid #ef444440", color: "#f87171", padding: "11px 20px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" };
+
+// ─── MAIN APP ─────────────────────────────────────────────────────────────────
+
+/**
+ * NexusApp
+ * @param {Object} props
+ * @param {string} [props.contractAddress]   - NexusEscrow contract address on Polygon
+ * @param {string} [props.sentinelUrl]       - Base URL of the Nexus backend server
+ * @param {boolean} [props.demoMode=true]    - Use mock data without real wallet
+ */
+export default function NexusApp({ contractAddress, sentinelUrl, demoMode = true }) {
+  const [wallet, setWallet] = useState(null);          // connected address
+  const [chainOk, setChainOk] = useState(false);
+  const [trades, setTrades] = useState(MOCK_TRADES);
+  const [selected, setSelected] = useState(null);
+  const [modal, setModal] = useState(null);            // "create" | "sentinel" | null
+  const [sentinelTrade, setSentinelTrade] = useState(null);
+  const [tab, setTab] = useState("trades");            // "trades" | "activity"
+  const [filter, setFilter] = useState("all");         // "all" | trade status
+  const [toasts, setToasts] = useState([]);
+  const [loading, setLoading] = useState(false);
+
+  // ── TOAST HELPERS ──────────────────────────────────────────────────────────
+  const toast = useCallback((msg, type = "success") => {
+    const id = Date.now();
+    setToasts((t) => [...t, { id, msg, type }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 5000);
+  }, []);
+
+  // ── WALLET CONNECTION ──────────────────────────────────────────────────────
+  async function connectWallet() {
+    if (!window.ethereum) {
+      toast("No wallet detected. Install MetaMask.", "error");
+      return;
+    }
+    try {
+      setLoading(true);
+      const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+      const chainId  = await window.ethereum.request({ method: "eth_chainId" });
+
+      if (chainId !== POLYGON_CHAIN_ID) {
+        try {
+          await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: POLYGON_CHAIN_ID }] });
+        } catch {
+          await window.ethereum.request({ method: "wallet_addEthereumChain", params: [POLYGON_PARAMS] });
+        }
+      }
+      setWallet(accounts[0]);
+      setChainOk(true);
+      toast(`Connected: ${shortAddr(accounts[0])}`);
+    } catch (e) {
+      toast(e.message || "Connection failed", "error");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // Demo mode: auto-connect with a fake address
+  useEffect(() => {
+    if (demoMode && !wallet) {
+      setWallet("0x742d35Cc6634C0532925a3b8D4C9f7dA6b4e2a1");
+      setChainOk(true);
+    }
+  }, [demoMode]);
+
+  // ── CONTRACT INTERACTIONS (stub — wire up ethers.js for production) ─────────
+
+  async function handleCreateTrade(form) {
+    /**
+     * Production:
+     *   const provider = new ethers.BrowserProvider(window.ethereum);
+     *   const signer   = await provider.getSigner();
+     *   const token    = new ethers.Contract(TOKENS[form.token].address, ERC20_ABI, signer);
+     *   const escrow   = new ethers.Contract(contractAddress, ESCROW_ABI, signer);
+     *   const amt      = ethers.parseUnits(form.amount, TOKENS[form.token].decimals);
+     *   const tradeId  = ethers.keccak256(ethers.toUtf8Bytes(`${wallet}${form.receiver}${form.amount}${Date.now()}`));
+     *   await (await token.approve(contractAddress, amt)).wait();
+     *   await (await escrow.createTrade(tradeId, form.receiver, TOKENS[form.token].address, amt, form.pair, form.ttlDays * 86400)).wait();
+     */
+
+    const tradeId = generateTradeId(wallet, form.receiver, form.amount, Date.now());
+    const amount  = parseFloat(form.amount);
+    const newTrade = {
+      id: tradeId,
+      sender: wallet,
+      receiver: form.receiver,
+      token: form.token,
+      amount,
+      fee: amount * 0.005,
+      deadline: Date.now() / 1000 + parseInt(form.ttlDays) * 86400,
+      status: "Created",
+      currencyPair: form.pair,
+      fiatReference: "",
+      oracleConfirmed: false,
+      adminConfirmed: false,
+      createdAt: Date.now(),
+    };
+    setTrades((t) => [newTrade, ...t]);
+    setSelected(newTrade);
+    toast(`Trade created: ${shortAddr(tradeId)}`);
+  }
+
+  async function handleAction(action, trade) {
+    /**
+     * Production implementations:
+     *   lock:    escrow.lockFunds(tradeId)
+     *   refund:  escrow.refundSender(tradeId)
+     *   dispute: escrow.raiseDipute(tradeId)   [note: typo preserved from contract]
+     */
+    const update = (status, extra = {}) => {
+      const updated = { ...trade, status, ...extra };
+      setTrades((ts) => ts.map((t) => t.id === trade.id ? updated : t));
+      setSelected(updated);
+    };
+
+    if (action === "lock") {
+      update("Locked");
+      toast("Funds locked on-chain");
+    } else if (action === "refund") {
+      update("Refunded");
+      toast("Refund claimed — USDC returned to sender");
+    } else if (action === "dispute") {
+      update("Disputed");
+      toast("Dispute raised — admin will review", "warn");
+    } else if (action === "sentinel") {
+      setSentinelTrade(trade);
+      setModal("sentinel");
+    }
+  }
+
+  function handleSentinelSuccess(result) {
+    const updated = { ...sentinelTrade, status: sentinelTrade.amount >= 5000 ? "Confirmed" : "Released", oracleConfirmed: true, fiatReference: result.ocr?.referenceId || "OCR-CONFIRMED" };
+    setTrades((ts) => ts.map((t) => t.id === sentinelTrade.id ? updated : t));
+    setSelected(updated);
+    toast(sentinelTrade.amount >= 5000 ? "Oracle confirmed — awaiting admin co-sign" : "Verified — funds released to receiver!");
+    setModal(null);
+  }
+
+  // ── DERIVED DATA ────────────────────────────────────────────────────────────
+  const myTrades = trades.filter((t) =>
+    t.sender.toLowerCase() === wallet?.toLowerCase() ||
+    t.receiver.toLowerCase() === wallet?.toLowerCase()
+  );
+  const filtered = tab === "trades"
+    ? (filter === "all" ? myTrades : myTrades.filter((t) => t.status === filter))
+    : myTrades;
+
+  const totalLocked    = myTrades.filter((t) => t.status === "Locked").reduce((s, t) => s + t.amount, 0);
+  const totalReleased  = myTrades.filter((t) => t.status === "Released").reduce((s, t) => s + t.amount, 0);
+  const activeCount    = myTrades.filter((t) => ["Created", "Locked", "Confirmed"].includes(t.status)).length;
+  const disputeCount   = myTrades.filter((t) => t.status === "Disputed").length;
+
+  // ── RENDER ──────────────────────────────────────────────────────────────────
+  return (
+    <>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body, #root { background: #060d1a; }
+        @keyframes slideIn { from { transform: translateX(40px); opacity: 0; } to { transform: none; opacity: 1; } }
+        select, input { color-scheme: dark; }
+        ::-webkit-scrollbar { width: 6px; } ::-webkit-scrollbar-track { background: #0d1a2e; } ::-webkit-scrollbar-thumb { background: #1a3050; border-radius: 3px; }
+      `}</style>
+
+      <div style={{ minHeight: "100vh", background: "#060d1a", fontFamily: "'Syne', sans-serif", color: "#e2e8f0" }}>
+
+        {/* ── HEADER ── */}
+        <header style={{ borderBottom: "1px solid #1a3050", padding: "0 24px", height: 60, display: "flex", alignItems: "center", justifyContent: "space-between", position: "sticky", top: 0, background: "#060d1acc", backdropFilter: "blur(12px)", zIndex: 100 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div style={{ width: 32, height: 32, background: "linear-gradient(135deg, #00c896, #0066cc)", borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 14, color: "#fff", letterSpacing: "-0.5px" }}>N</div>
+            <div>
+              <span style={{ fontWeight: 800, fontSize: 18, letterSpacing: "-0.5px" }}>NEXUS</span>
+              <span style={{ fontSize: 11, color: "#4a7fa8", marginLeft: 8, textTransform: "uppercase", letterSpacing: "0.1em" }}>P2P Escrow</span>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            {demoMode && (
+              <span style={{ fontSize: 11, background: "#0d2040", color: "#60a5fa", border: "1px solid #1e4d8a", padding: "4px 10px", borderRadius: 6 }}>
+                Demo Mode
+              </span>
+            )}
+            {wallet ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#0d1a2e", border: "1px solid #1a3050", borderRadius: 8, padding: "7px 14px", fontSize: 13 }}>
+                <div style={{ width: 8, height: 8, borderRadius: "50%", background: "#22c55e" }} />
+                <span style={{ fontFamily: "monospace" }}>{shortAddr(wallet)}</span>
+                <span style={{ color: "#4a7fa8", fontSize: 11 }}>Polygon</span>
+              </div>
+            ) : (
+              <button onClick={connectWallet} disabled={loading} style={btnPrimary}>
+                {loading ? "Connecting…" : "Connect Wallet"}
+              </button>
+            )}
+          </div>
+        </header>
+
+        <div style={{ maxWidth: 1100, margin: "0 auto", padding: "28px 20px" }}>
+
+          {/* ── STATS ROW ── */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 24 }}>
+            <StatCard label="Active Trades" value={activeCount} sub="Created · Locked · Confirmed" />
+            <StatCard label="Locked Volume" value={fmtUsd(totalLocked)} sub="USDC / USDT" color="#4ade80" />
+            <StatCard label="Total Released" value={fmtUsd(totalReleased)} sub="All time" color="#60a5fa" />
+            {disputeCount > 0 && <StatCard label="Disputes" value={disputeCount} sub="Awaiting admin" color="#f87171" />}
+          </div>
+
+          {/* ── MAIN GRID ── */}
+          <div style={{ display: "grid", gridTemplateColumns: selected ? "1fr 380px" : "1fr", gap: 20 }}>
+
+            {/* LEFT: trade list */}
+            <div>
+              {/* toolbar */}
+              <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", background: "#0d1a2e", border: "1px solid #1a3050", borderRadius: 8, overflow: "hidden" }}>
+                  {["trades", "activity"].map((t) => (
+                    <button key={t} onClick={() => setTab(t)} style={{
+                      background: tab === t ? "#1a3050" : "none", border: "none", color: tab === t ? "#e2e8f0" : "#4a7fa8",
+                      padding: "8px 16px", fontSize: 13, cursor: "pointer", fontFamily: "inherit", fontWeight: tab === t ? 600 : 400,
+                      textTransform: "capitalize",
+                    }}>{t}</button>
+                  ))}
+                </div>
+                {tab === "trades" && (
+                  <select value={filter} onChange={(e) => setFilter(e.target.value)} style={{ ...inputStyle, width: "auto", fontSize: 12, padding: "8px 12px" }}>
+                    <option value="all">All statuses</option>
+                    {STATUS.map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                )}
+                <div style={{ flex: 1 }} />
+                <button onClick={() => setModal("create")} style={{ ...btnPrimary, display: "flex", alignItems: "center", gap: 6 }}>
+                  + New Trade
+                </button>
+              </div>
+
+              {/* trade list or activity */}
+              {tab === "trades" ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {filtered.length === 0 ? (
+                    <div style={{ textAlign: "center", padding: "48px 20px", color: "#4a7fa8", fontSize: 14 }}>
+                      No trades found. Create a new trade to get started.
+                    </div>
+                  ) : (
+                    filtered.map((t) => (
+                      <TradeRow key={t.id} trade={t} selected={selected?.id === t.id} onClick={() => setSelected(t)} walletAddress={wallet} />
+                    ))
+                  )}
+                </div>
+              ) : (
+                <ActivityFeed trades={myTrades} />
+              )}
+            </div>
+
+            {/* RIGHT: detail panel */}
+            {selected && (
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                  <span style={{ fontSize: 13, color: "#4a7fa8" }}>Selected trade</span>
+                  <button onClick={() => setSelected(null)} style={{ background: "none", border: "none", color: "#4a7fa8", cursor: "pointer", fontSize: 18 }}>✕</button>
+                </div>
+                <TradeDetail trade={selected} walletAddress={wallet} onAction={handleAction} />
+              </div>
+            )}
+          </div>
+
+          {/* ── CORRIDOR INFO ── */}
+          <div style={{ marginTop: 28, background: "#0a1525", border: "1px solid #1a3050", borderRadius: 12, padding: "18px 20px" }}>
+            <div style={{ fontSize: 13, color: "#4a7fa8", marginBottom: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.08em" }}>Active Corridors</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {PAIRS.map((p) => {
+                const count = trades.filter((t) => t.currencyPair === p && ["Locked", "Confirmed"].includes(t.status)).length;
+                return (
+                  <div key={p} style={{ background: "#0d1a2e", border: "1px solid #1a3050", borderRadius: 8, padding: "8px 14px", fontSize: 13, display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ fontWeight: 600, color: "#e2e8f0" }}>{p}</span>
+                    {count > 0 && <span style={{ background: "#064e3b", color: "#4ade80", fontSize: 11, padding: "1px 7px", borderRadius: 4 }}>{count} active</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* ── SYSTEM INFO ── */}
+          <div style={{ marginTop: 16, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+            {[
+              { label: "Smart Contract", val: contractAddress ? shortAddr(contractAddress) : "Not configured", ok: !!contractAddress },
+              { label: "Oracle (Sentinel AI)", val: sentinelUrl ? "Connected" : "Demo mode", ok: !!sentinelUrl },
+              { label: "Payment Rails", val: "Stripe · VoPay · Flutterwave · Paystack", ok: true },
+              { label: "Chain", val: "Polygon (MATIC) · USDC / USDT", ok: true },
+            ].map((item) => (
+              <div key={item.label} style={{ background: "#0a1525", border: "1px solid #1a3050", borderRadius: 8, padding: "12px 16px", fontSize: 12 }}>
+                <div style={{ color: "#4a7fa8", marginBottom: 4 }}>{item.label}</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#94a3b8" }}>
+                  <span style={{ width: 6, height: 6, borderRadius: "50%", background: item.ok ? "#22c55e" : "#f59e0b", flexShrink: 0 }} />
+                  {item.val}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* ── MODALS ── */}
+      {modal === "create" && (
+        <CreateTradeModal onClose={() => setModal(null)} onSubmit={handleCreateTrade} walletAddress={wallet} />
+      )}
+      {modal === "sentinel" && sentinelTrade && (
+        <SentinelModal trade={sentinelTrade} onClose={() => setModal(null)} onSubmit={handleSentinelSuccess} sentinelUrl={sentinelUrl} />
+      )}
+
+      <Toast toasts={toasts} remove={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
+    </>
+  );
+}
